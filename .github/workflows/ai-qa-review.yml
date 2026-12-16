@@ -1,0 +1,96 @@
+name: AI QA Code Reviewer
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  qa_review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Google GenAI SDK
+        run: pip install google-genai
+
+      - name: Run AI QA Agent
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          python - << 'EOF'
+          import os
+          import subprocess
+          import json
+          import urllib.request
+          from google import genai
+
+          client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+          # Get PR diff
+          try:
+              diff = subprocess.check_output(["git", "diff", "origin/main...HEAD"]).decode("utf-8")
+          except Exception:
+              diff = subprocess.check_output(["git", "diff", "HEAD~1...HEAD"]).decode("utf-8")
+
+          if not diff.strip():
+              diff = "No code diff detected."
+
+          prompt = f"""
+          You are a Senior QA Automation Architect. Review this code diff from a Pull Request:
+
+          {diff}
+
+          Provide a concise review with:
+          1. ⚠️ Potential Bugs & Edge Cases
+          2. 🧪 Recommended Test Cases before merging
+          """
+
+          # Auto-select the first working flash model available to this key
+          candidates = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+          review_comment = None
+
+          for mod in candidates:
+              try:
+                  print(f"Trying model: {mod}...")
+                  response = client.models.generate_content(model=mod, contents=prompt)
+                  review_comment = response.text
+                  print(f"Successfully generated review with {mod}!")
+                  break
+              except Exception as e:
+                  print(f"Failed with {mod}: {e}")
+
+          if not review_comment:
+              review_comment = "⚠️ Automated QA Alert: The diff could not be processed by the LLM endpoint."
+
+          # Post to PR comments
+          repo = os.environ["REPO_NAME"]
+          pr_num = os.environ["PR_NUMBER"]
+          token = os.environ["GITHUB_TOKEN"]
+
+          url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments"
+          headers = {
+              "Authorization": f"token {token}",
+              "Accept": "application/vnd.github.v3+json",
+              "Content-Type": "application/json"
+          }
+          data = json.dumps({"body": f"### 🤖 AI QA Agent Review\n\n{review_comment}"}).encode("utf-8")
+
+          req = urllib.request.Request(url, data=data, headers=headers)
+          with urllib.request.urlopen(req) as resp:
+              print(f"Success! Status: {resp.status}")
+          EOF
